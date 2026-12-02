@@ -3,11 +3,15 @@ package tsrocksdb
 import (
 	"encoding/binary"
 	"runtime"
+	"slices"
 
 	"github.com/linxGnu/grocksdb"
 )
 
-const VersionDBCFName = "versiondb"
+const (
+	VersionDBCFName = "versiondb"
+	defaultCFName   = "default"
+)
 
 // NewVersionDBOpts returns the options used for the versiondb column family.
 // FIXME: we don't enable dict compression for SSTFileWriter, because otherwise the file writer won't report correct file size.
@@ -36,6 +40,12 @@ func NewVersionDBOpts(sstFileWriter bool) *grocksdb.Options {
 	opts.SetCompressionOptionsParallelThreads(4)
 
 	if !sstFileWriter {
+		// OptimizeLevelStyleCompaction leaves L0/L1 uncompressed, but flushed files with no key overlap
+		// (e.g. from restore-versiondb) are moved down to the bottommost level as is.
+		levels := slices.Repeat([]grocksdb.CompressionType{grocksdb.LZ4Compression}, opts.GetNumLevels())
+		levels[0], levels[1] = grocksdb.ZSTDCompression, grocksdb.ZSTDCompression
+		opts.SetCompressionPerLevel(levels)
+
 		// compression options at bottommost level
 		opts.SetBottommostCompression(grocksdb.ZSTDCompression)
 		compressOpts := grocksdb.NewDefaultCompressionOptions()
@@ -54,8 +64,12 @@ func OpenVersionDB(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, erro
 	opts := grocksdb.NewDefaultOptions()
 	opts.SetCreateIfMissing(true)
 	opts.SetCreateIfMissingColumnFamilies(true)
+	return openVersionDB(dir, opts)
+}
+
+func openVersionDB(dir string, opts *grocksdb.Options) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
 	db, cfHandles, err := grocksdb.OpenDbColumnFamilies(
-		opts, dir, []string{"default", VersionDBCFName},
+		opts, dir, []string{defaultCFName, VersionDBCFName},
 		[]*grocksdb.Options{opts, NewVersionDBOpts(false)},
 	)
 	if err != nil {
@@ -64,11 +78,22 @@ func OpenVersionDB(dir string) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, erro
 	return db, cfHandles[1], nil
 }
 
+func compactionDBOpts(rateBytesPerSec int64) *grocksdb.Options {
+	opts := grocksdb.NewDefaultOptions()
+	// a manual compaction otherwise runs on a single thread
+	opts.SetMaxSubcompactions(uint32(runtime.NumCPU()))
+	if rateBytesPerSec > 0 {
+		// refill period and fairness are rocksdb's defaults; SetRateLimiter takes ownership of the limiter
+		opts.SetRateLimiter(grocksdb.NewGenericRateLimiter(rateBytesPerSec, 100_000, 10, grocksdb.RateLimiterModeWritesOnly, false))
+	}
+	return opts
+}
+
 // OpenVersionDBForReadOnly open versiondb in readonly mode
 func OpenVersionDBForReadOnly(dir string, errorIfWalFileExists bool) (*grocksdb.DB, *grocksdb.ColumnFamilyHandle, error) {
 	opts := grocksdb.NewDefaultOptions()
 	db, cfHandles, err := grocksdb.OpenDbForReadOnlyColumnFamilies(
-		opts, dir, []string{"default", VersionDBCFName},
+		opts, dir, []string{defaultCFName, VersionDBCFName},
 		[]*grocksdb.Options{opts, NewVersionDBOpts(false)},
 		errorIfWalFileExists,
 	)
@@ -88,7 +113,7 @@ func OpenVersionDBAndTrimHistory(dir string, version int64) (*grocksdb.DB, *groc
 	opts.SetCreateIfMissing(true)
 	opts.SetCreateIfMissingColumnFamilies(true)
 	db, cfHandles, err := grocksdb.OpenDbAndTrimHistory(
-		opts, dir, []string{"default", VersionDBCFName},
+		opts, dir, []string{defaultCFName, VersionDBCFName},
 		[]*grocksdb.Options{opts, NewVersionDBOpts(false)},
 		ts[:],
 	)

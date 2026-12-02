@@ -96,7 +96,7 @@ func (s Store) PutAtVersion(version int64, changeSet []*types.StoreKVPair) error
 
 func (s Store) GetAtVersionSlice(storeKey string, key []byte, version *int64) (*grocksdb.Slice, error) {
 	readOpts := newTSReadOptions(version)
-	defer readOpts.Destroy()
+	defer readOpts.Destroy() // safe: GetCFWithTS completes synchronously before this function returns
 	value, ts, err := s.db.GetCFWithTS(
 		readOpts,
 		s.cfHandle,
@@ -109,6 +109,7 @@ func (s Store) GetAtVersionSlice(storeKey string, key []byte, version *int64) (*
 
 	if value.Exists() && s.skipVersionZero {
 		if binary.LittleEndian.Uint64(ts.Data()) == 0 {
+			value.Free() // not returned to the caller on this path; free the C buffer
 			return grocksdb.NewSlice(nil, 0), nil
 		}
 	}
@@ -165,12 +166,12 @@ func (s Store) iteratorAtVersion(storeKey string, start, end []byte, version *in
 	}
 
 	prefix := storePrefix(storeKey)
+	domainStart, domainEnd := start, end
 	start, end = iterateWithPrefix(prefix, start, end)
 
 	readOpts := newTSReadOptions(version)
-	defer readOpts.Destroy()
 	itr := s.db.NewIteratorCF(readOpts, s.cfHandle)
-	return newRocksDBIterator(itr, prefix, start, end, reverse, s.skipVersionZero), nil
+	return newRocksDBIterator(itr, prefix, start, end, domainStart, domainEnd, reverse, s.skipVersionZero, readOpts), nil
 }
 
 // FeedChangeSet is used to migrate legacy change sets into versiondb
@@ -196,7 +197,9 @@ func (s Store) FeedChangeSet(version int64, store string, changeSet *iavl.Change
 	return s.db.Write(defaultWriteOpts, batch)
 }
 
-// Import loads the initial version of the state
+// Import writes the streamed entries at the given version. It does not mark the
+// version as latest; callers must call SetLatestVersion once the stream has been
+// fully consumed.
 func (s Store) Import(version int64, ch <-chan versiondb.ImportEntry) error {
 	batch := grocksdb.NewWriteBatch()
 	defer batch.Destroy()
@@ -224,7 +227,7 @@ func (s Store) Import(version int64, ch <-chan versiondb.ImportEntry) error {
 		}
 	}
 
-	return s.SetLatestVersion(version)
+	return nil
 }
 
 func (s Store) Flush() error {
@@ -235,6 +238,13 @@ func (s Store) Flush() error {
 		s.db.Flush(opts),
 		s.db.FlushCF(s.cfHandle, opts),
 	)
+}
+
+// Close does not flush the memtable; call Flush first if durability is needed.
+func (s Store) Close() error {
+	s.cfHandle.Destroy()
+	s.db.Close()
+	return nil
 }
 
 // FixData fixes wrong data written in versiondb due to rocksdb upgrade, the operation is idempotent.
@@ -365,7 +375,7 @@ func cloneAppend(bz, tail []byte) (res []byte) {
 	res = make([]byte, len(bz)+len(tail))
 	copy(res, bz)
 	copy(res[len(bz):], tail)
-	return
+	return res
 }
 
 // Returns a slice of the same length (big endian)
@@ -381,7 +391,7 @@ func cpIncr(bz []byte) (ret []byte) {
 	for i := len(bz) - 1; i >= 0; i-- {
 		if ret[i] < byte(0xFF) {
 			ret[i]++
-			return
+			return ret
 		}
 		ret[i] = byte(0x00)
 		if i == 0 {

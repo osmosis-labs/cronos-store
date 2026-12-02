@@ -11,16 +11,28 @@ import (
 type rocksDBIterator struct {
 	source             *grocksdb.Iterator
 	prefix, start, end []byte
-	isReverse          bool
-	isInvalid          bool
+	// domainStart, domainEnd are the caller's unprefixed bounds; start/end
+	// get rewritten to the prefixed range used for Valid()'s checks.
+	domainStart, domainEnd []byte
+	isReverse              bool
+	isInvalid              bool
 
 	// see: https://github.com/crypto-org-chain/cronos-store/issues/1683
 	skipVersionZero bool
+
+	// readOpts must outlive the iterator because DBIter holds a pointer into the
+	// rocksdb_readoptions_t struct (timestamp_ub_). Destroying ReadOptions while
+	// the iterator is alive causes a dangling pointer and use-after-free.
+	readOpts *grocksdb.ReadOptions
+
+	// err is captured from source.Err() on Close so Error() remains usable after
+	// source is nilled out.
+	err error
 }
 
 var _ versiondb.Iterator = (*rocksDBIterator)(nil)
 
-func newRocksDBIterator(source *grocksdb.Iterator, prefix, start, end []byte, isReverse, skipVersionZero bool) *rocksDBIterator {
+func newRocksDBIterator(source *grocksdb.Iterator, prefix, start, end, domainStart, domainEnd []byte, isReverse, skipVersionZero bool, readOpts *grocksdb.ReadOptions) *rocksDBIterator {
 	if isReverse {
 		if end == nil {
 			source.SeekToLast()
@@ -48,18 +60,22 @@ func newRocksDBIterator(source *grocksdb.Iterator, prefix, start, end []byte, is
 		prefix:          prefix,
 		start:           start,
 		end:             end,
+		domainStart:     domainStart,
+		domainEnd:       domainEnd,
 		isReverse:       isReverse,
 		isInvalid:       false,
 		skipVersionZero: skipVersionZero,
+		readOpts:        readOpts,
 	}
 
 	it.trySkipZeroVersion()
 	return it
 }
 
-// Domain implements Iterator.
+// Domain implements Iterator. Returns the unprefixed bounds to match Key()'s
+// stripped-prefix output.
 func (itr *rocksDBIterator) Domain() ([]byte, []byte) {
-	return itr.start, itr.end
+	return itr.domainStart, itr.domainEnd
 }
 
 // Valid implements Iterator.
@@ -121,7 +137,7 @@ func (itr *rocksDBIterator) Value() []byte {
 }
 
 // Next implements Iterator.
-func (itr rocksDBIterator) Next() {
+func (itr *rocksDBIterator) Next() {
 	itr.assertIsValid()
 	if itr.isReverse {
 		itr.source.Prev()
@@ -132,29 +148,45 @@ func (itr rocksDBIterator) Next() {
 	itr.trySkipZeroVersion()
 }
 
-func (itr rocksDBIterator) timestamp() uint64 {
+func (itr *rocksDBIterator) timestamp() uint64 {
 	ts := itr.source.Timestamp()
 	defer ts.Free()
 	return binary.LittleEndian.Uint64(ts.Data())
 }
 
-func (itr rocksDBIterator) trySkipZeroVersion() {
+func (itr *rocksDBIterator) trySkipZeroVersion() {
 	if itr.skipVersionZero {
 		for itr.Valid() && itr.timestamp() == 0 {
-			itr.Next()
+			if itr.isReverse {
+				itr.source.Prev()
+			} else {
+				itr.source.Next()
+			}
 		}
 	}
 }
 
 // Error implements Iterator.
 func (itr *rocksDBIterator) Error() error {
+	if itr.source == nil {
+		return itr.err
+	}
 	return itr.source.Err()
 }
 
 // Close implements Iterator.
 func (itr *rocksDBIterator) Close() error {
-	itr.source.Close()
-	return nil
+	itr.isInvalid = true
+	if itr.source != nil {
+		itr.err = itr.source.Err()
+		itr.source.Close()
+		itr.source = nil
+	}
+	if itr.readOpts != nil {
+		itr.readOpts.Destroy()
+		itr.readOpts = nil
+	}
+	return itr.err
 }
 
 func (itr *rocksDBIterator) assertIsValid() {

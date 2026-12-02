@@ -9,7 +9,7 @@ import (
 	"github.com/crypto-org-chain/cronos-store/versiondb/tsrocksdb"
 	"github.com/stretchr/testify/suite"
 
-	"github.com/cosmos/cosmos-sdk/store/v2/types"
+	"cosmossdk.io/store/types"
 )
 
 type CompactVersionDBCmdSuite struct {

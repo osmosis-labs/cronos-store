@@ -11,7 +11,7 @@ import (
 	"github.com/linxGnu/grocksdb"
 	"github.com/stretchr/testify/suite"
 
-	"github.com/cosmos/cosmos-sdk/store/v2/types"
+	"cosmossdk.io/store/types"
 )
 
 const (
